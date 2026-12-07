@@ -1,0 +1,116 @@
+---
+- name: Verify that a Linux backup can be restored
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+
+  vars:
+    simulate_corruption: false
+    sample_files:
+      - name: service.conf
+        mode: "0640"
+        content: |
+          [service]
+          log_level=info
+      - name: state.txt
+        mode: "0600"
+        content: |
+          Example application state
+          last_successful_run=2026-01-01
+
+  tasks:
+    - name: Run restore drill in an isolated workspace
+      when: not ansible_check_mode
+      block:
+        - name: Allocate a temporary workspace
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: ansible-restore-lab-
+          register: workspace
+
+        - name: Create separate source and restore directories
+          ansible.builtin.file:
+            path: "{{ workspace.path }}/{{ item }}"
+            state: directory
+            mode: "0700"
+          loop:
+            - source
+            - restored
+
+        - name: Populate the source with synthetic application data
+          ansible.builtin.copy:
+            dest: "{{ workspace.path }}/source/{{ item.name }}"
+            mode: "{{ item.mode }}"
+            content: "{{ item.content }}"
+          loop: "{{ sample_files }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Record source checksums and permissions
+          ansible.builtin.stat:
+            path: "{{ workspace.path }}/source/{{ item.name }}"
+            checksum_algorithm: sha256
+          loop: "{{ sample_files }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: manifest
+
+        - name: Archive the source directory contents
+          ansible.builtin.command:
+            argv:
+              - tar
+              - --create
+              - --file
+              - "{{ workspace.path }}/backup.tar"
+              - --directory
+              - "{{ workspace.path }}/source"
+              - .
+
+        - name: Restore into the empty directory
+          ansible.builtin.command:
+            argv:
+              - tar
+              - --extract
+              - --same-permissions
+              - --file
+              - "{{ workspace.path }}/backup.tar"
+              - --directory
+              - "{{ workspace.path }}/restored"
+
+        - name: Corrupt a restored file to exercise the verification failure
+          ansible.builtin.copy:
+            dest: "{{ workspace.path }}/restored/service.conf"
+            content: "Corrupted test payload\n"
+            mode: "0640"
+          when: simulate_corruption | bool
+
+        - name: Read restored checksums and permissions
+          ansible.builtin.stat:
+            path: "{{ workspace.path }}/restored/{{ item.name }}"
+            checksum_algorithm: sha256
+          loop: "{{ sample_files }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: restored
+
+        - name: Compare each restored file with its source manifest entry
+          ansible.builtin.assert:
+            that:
+              - item.stat.exists
+              - item.stat.isreg
+              - item.stat.checksum == manifest.results[file_index].stat.checksum
+              - item.stat.mode == manifest.results[file_index].stat.mode
+            fail_msg: "Restore validation failed for {{ item.item.name }}."
+            success_msg: "{{ item.item.name }} matches the source checksum and permissions."
+          loop: "{{ restored.results }}"
+          loop_control:
+            index_var: file_index
+            label: "{{ item.item.name }}"
+
+      always:
+        - name: Remove the disposable lab workspace
+          ansible.builtin.file:
+            path: "{{ workspace.path }}"
+            state: absent
+          when: workspace is defined and workspace.path is defined
